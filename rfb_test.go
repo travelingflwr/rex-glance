@@ -306,3 +306,16 @@ func TestPatchSkipsTilesThatDidNotReallyChange(t *testing.T) {
 		t.Fatal("redrew tiles that hadn't changed")
 	}
 }
+
+func TestReduceColoursKeepsEnds(t *testing.T) {
+	for _, bits := range []int{3, 4, 5} {
+		pix := []byte{0, 255, 128, 7}
+		reduceColours(pix, bits)
+		if pix[0] != 0 || pix[1] != 255 {
+			t.Errorf("%d bits: black and white became %d and %d", bits, pix[0], pix[1])
+		}
+		if d := int(pix[2]) - 128; d < -(256>>bits) || d > 256>>bits {
+			t.Errorf("%d bits: 128 became %d", bits, pix[2])
+		}
+	}
+}

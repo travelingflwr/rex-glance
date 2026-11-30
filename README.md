@@ -6,7 +6,7 @@ Jump onto another machine's screen from a [Rex](https://www.superlogical.com/rex
 
 The moments when a terminal isn't enough and you need the screen for a minute: a stuck dialog to click, a login window, a setting that only has a GUI, a quick look at what's showing. You open it, do the thing, and close it.
 
-It is **not** a remote desktop to work in all day, and not for video. For that, use a real screen-sharing app ([rootshell](https://github.com/kitknox/rootshell), Screen Sharing.app).
+It is **not** a remote desktop to work in all day, and not for video. **Glance is for quick fixes: get in, do the thing, get out.** To stay usable on a phone over cellular, it trades picture quality for speed (fewer colours, and with `--slow` lower resolution too), so long sessions aren't pleasant and aren't the point. For that, use a real screen-sharing app ([rootshell](https://github.com/kitknox/rootshell), Screen Sharing.app).
 
 ## What it values
 
@@ -73,7 +73,7 @@ The first time, it asks for the password with typing hidden, and offers to keep 
 | --- | --- |
 | Typing, Ctrl-C, arrows, Tab, Escape… | Go to the machine as typed |
 | **Ctrl+Option+key** | On a Mac, that key with ⌘: Ctrl+Option+Space is Spotlight, Ctrl+Option+C is copy. Rex keeps ⌘ itself for its own shortcuts. On Linux, Ctrl+Alt stays Ctrl+Alt |
-| **Ctrl-]** | Quit, the way telnet does |
+| **Ctrl-]**, or tap **✕ Done** | Quit. Ctrl-] is the telnet key; Done, at the right end of the status line, is for a phone or iPad, where Ctrl-] is hard to type |
 
 The mouse works as you'd expect: clicks, drags, right-click, the scroll wheel and hover. Rex reports the pointer per pixel, so a click lands where you point.
 
@@ -82,6 +82,7 @@ The mouse works as you'd expect: clicks, drags, right-click, the scroll wheel an
 ```sh
 rex-glance look <machine>               # the screen in this pane
 rex-glance look <machine> --fast        # draw at 1×: less sharp, about a quarter of the data
+rex-glance look <machine> --slow        # for a phone on cellular: 1× and fewer colours, about a tenth
 rex-glance look <machine> --ask         # ask for the password even if one is saved
 rex-glance look <machine> --snapshot out.png
 rex-glance look --choose Name=host …    # ask in the window which machine
@@ -101,6 +102,8 @@ rex-glance probe                        # what this terminal can do
 
 - **The server's stream never waits for the screen.** Each update is applied and the next one requested at once. Drawing runs on its own and always paints the newest picture, so a slow link shows fewer frames, never older ones.
 - **Only real change is sent.** Changes are tracked on 32-pixel tiles, and a tile is redrawn only if its pixels differ from what was last drawn. This matters for macOS Screen Sharing, which reports most of a window as changed for a typed letter: on a 1920×1080 Mac it sent two-thirds of the screen about six times a second while someone typed, which was 2–3 seconds of lag on an iPad until this check. Now typing on a Mac is as quick as on Linux.
+- **Fewer colours.** Each channel is drawn with 32 shades instead of 256 (16 with `--slow`). For screens of text and windows it looks the same, and compresses to about a third: a full 1920×1080 frame is about 0.4 MB instead of 1.4 MB.
+- **A few draws a second at most.** Changes in between go out together, as the newest picture.
 - **It adapts.** If drawing keeps taking more than a quarter of a second, it drops from 2× to 1×, and the status line says so.
 
 ## When something's wrong

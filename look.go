@@ -157,6 +157,7 @@ func lookCmd(args []string) error {
 	port := fs.Int("port", 5900, "the screen-sharing port on that machine")
 	snapshot := fs.String("snapshot", "", "save one frame to this PNG and exit")
 	fast := fs.Bool("fast", false, "draw at the pane's point size: less sharp on Retina, about a quarter of the data")
+	slow := fs.Bool("slow", false, "for a slow link, like a phone on cellular: --fast with fewer colours, about a tenth of the data")
 	ask := fs.Bool("ask", false, "ask for the password even if one is saved")
 	choose := fs.Bool("choose", false, "ask here which machine, from the ones given as Name=host")
 	host := ""
@@ -201,8 +202,19 @@ func lookCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
 	c, err := handshake(conn, *userName, pw)
+	if err != nil && errors.Is(err, io.EOF) {
+		// macOS Screen Sharing hangs up on a new viewer for a few seconds
+		// after the last one leaves. Wait it out once.
+		conn.Close()
+		fmt.Fprintln(os.Stderr, "screen sharing is busy; trying again…")
+		time.Sleep(3 * time.Second)
+		if conn, err = dial(host, *port); err != nil {
+			return err
+		}
+		c, err = handshake(conn, *userName, pw)
+	}
+	defer conn.Close()
 	if err != nil {
 		if fromKeychain && strings.Contains(err.Error(), "login refused") {
 			return fmt.Errorf("%w (the saved password; run with --ask to type it again)", err)
@@ -218,11 +230,14 @@ func lookCmd(args []string) error {
 	if *snapshot != "" {
 		return snap(c, fb, *snapshot)
 	}
-	density := 2
-	if *fast {
+	density, bits := 2, 5
+	if *fast || *slow {
 		density = 1
 	}
-	return view(c, fb, host, density)
+	if *slow {
+		bits = 4
+	}
+	return view(c, fb, host, density, bits)
 }
 
 // snap waits for the first full frame and saves it.
@@ -272,16 +287,30 @@ type screen struct {
 	cols, crows int
 	rW, rH      int
 	density     int
-	rows        int
-	xs0, xs1    []int // for each drawn column, the screen columns it averages
-	ys0, ys1    []int
-	shown       []byte // the framebuffer as last drawn, to skip what didn\'t really change
+	// bits is the colour depth drawn, per channel: 5 (32 shades) looks the
+	// same as 8 for screens of text and windows and is a third of the data
+	// after compression; 4 flattens see-through backgrounds, and is less.
+	bits     int
+	rows     int
+	xs0, xs1 []int // for each drawn column, the screen columns it averages
+	ys0, ys1 []int
+	shown    []byte // the framebuffer as last drawn, to skip what didn\'t really change
 
 	frames    int
 	bytesSent int
-	since     time.Time
-	mac       bool // a Mac: Ctrl+Option sends ⌘
-	degraded  bool // dropped to 1× because drawing was slow
+	// paneCols is the pane's width in cells.
+	paneCols int
+	// Where the picture sits in the pane: offC×offR cells in from the top
+	// left, so it's centered. cw×ch is one cell in pane points. framed says
+	// a rounded frame is drawn around it (only when there's room).
+	offC, offR int
+	cw, ch     int
+	framed     bool
+	// doneCol is the first cell of the Done button on the status line.
+	doneCol  int
+	since    time.Time
+	mac      bool // a Mac: Ctrl+Option sends ⌘
+	degraded bool // dropped to 1× because drawing was slow
 }
 
 // layout fits the remote screen into the pane, keeping its shape and leaving
@@ -299,13 +328,26 @@ func (s *screen) layout() {
 		}
 	}
 	cw, ch := max(1, pw/cols), max(1, ph/rows)
-	availW, availH := float64(cols*cw), float64((rows-1)*ch)
+	// A frame takes a cell on each side, so only draw one when the pane is
+	// roomy. On a phone every cell goes to the picture.
+	m := 0
+	if cols >= 60 && rows >= 16 {
+		m = 1
+	}
+	availW, availH := float64((cols-2*m)*cw), float64((rows-1-2*m)*ch)
 	scale := min(availW/float64(s.fb.W), availH/float64(s.fb.H))
-	c := clamp(int(float64(s.fb.W)*scale/float64(cw)+0.5), 1, cols)
-	r := clamp(int(float64(s.fb.H)*scale/float64(ch)+0.5), 1, rows-1)
-	s.cols, s.crows, s.rows = c, r, rows
+	c := clamp(int(float64(s.fb.W)*scale/float64(cw)+0.5), 1, cols-2*m)
+	r := clamp(int(float64(s.fb.H)*scale/float64(ch)+0.5), 1, rows-1-2*m)
+	s.cols, s.crows, s.rows, s.paneCols = c, r, rows, cols
+	s.offC, s.offR = (cols-c)/2, (rows-1-r)/2
+	s.cw, s.ch, s.framed = cw, ch, m == 1
 	s.imgW, s.imgH = c*cw, r*ch
 	d := max(1, s.density)
+	// Wide cells mean the pane already reports device pixels (Rex on an
+	// iPhone or iPad), so 2× would send twice what the screen can show.
+	if cw >= 14 {
+		d = 1
+	}
 	s.rW, s.rH = min(s.fb.W, s.imgW*d), min(s.fb.H, s.imgH*d)
 	s.buildMaps()
 }
@@ -371,12 +413,30 @@ func (s *screen) sampleOut(ox, oy, ow, oh int) []byte {
 			i += 3
 		}
 	}
+	reduceColours(pix, s.bits)
 	return pix
+}
+
+// reduceColours keeps the top bits of each channel, copying them into the
+// low bits so white stays white. Fewer distinct values compress far better.
+func reduceColours(pix []byte, bits int) {
+	if bits <= 0 || bits >= 8 {
+		return
+	}
+	var lut [256]byte
+	mask := byte(0xff << (8 - bits))
+	for v := range lut {
+		q := byte(v) & mask
+		lut[v] = q | q>>bits | q>>(2*bits)
+	}
+	for i, v := range pix {
+		pix[i] = lut[v]
+	}
 }
 
 func deflate(b []byte) []byte {
 	var buf bytes.Buffer
-	w, _ := zlib.NewWriterLevel(&buf, zlib.BestSpeed)
+	w, _ := zlib.NewWriterLevel(&buf, zlib.DefaultCompression)
 	w.Write(b)
 	w.Close()
 	return buf.Bytes()
@@ -388,8 +448,15 @@ func (s *screen) full() {
 	_, _, w, h, pix := s.sample(Rect{0, 0, s.fb.W, s.fb.H})
 	s.shown = append(s.shown[:0], s.fb.Pix...)
 	var b bytes.Buffer
-	b.WriteString("\x1b_Ga=d,d=I,i=1,q=2\x1b\\\x1b[H\x1b[2J")
+	b.WriteString("\x1b_Ga=d,d=I,i=1,q=2\x1b\\")
+	// The whole pane in the backdrop color, then the frame, then the picture.
+	b.WriteString(bg(colBackdrop) + "\x1b[H\x1b[2J")
+	if s.framed {
+		s.frame(&b)
+	}
+	fmt.Fprintf(&b, "\x1b[%d;%dH", s.offR+1, s.offC+1)
 	kitty(&b, fmt.Sprintf("a=T,i=1,f=24,s=%d,v=%d,c=%d,r=%d,o=z,q=2,C=1", w, h, s.cols, s.crows), deflate(pix))
+	b.WriteString("\x1b[0m")
 	s.write(b.Bytes())
 	s.status()
 }
@@ -493,12 +560,13 @@ func (s *screen) send(c *rfbConn, ms *mouseState, ev event) error {
 	if ev.mouse {
 		s.mu.Lock()
 		w, h, fbW, fbH := s.imgW, s.imgH, s.fb.W, s.fb.H
+		px, py := ev.x-s.offC*s.cw, ev.y-s.offR*s.ch
 		s.mu.Unlock()
-		if !ev.motion && ev.press && (ev.x >= w || ev.y >= h) {
-			return nil // a click outside the picture (the status line) goes nowhere
+		if !ev.motion && ev.press && (px < 0 || py < 0 || px >= w || py >= h) {
+			return nil // a click outside the picture (the frame, the status line) goes nowhere
 		}
-		x := clamp(ev.x, 0, w-1) * fbW / max(w, 1)
-		y := clamp(ev.y, 0, h-1) * fbH / max(h, 1)
+		x := clamp(px, 0, w-1) * fbW / max(w, 1)
+		y := clamp(py, 0, h-1) * fbH / max(h, 1)
 		for _, mask := range ms.pointer(ev) {
 			if err := c.pointer(mask, x, y); err != nil {
 				return err
@@ -534,33 +602,125 @@ func (s *screen) send(c *rfbConn, ms *mouseState, ev event) error {
 	return nil
 }
 
-func (s *screen) status() {
-	secs := time.Since(s.since).Seconds()
-	keys := "Ctrl-] quits"
-	if s.mac {
-		keys = "Ctrl+Option+key: ⌘key · Ctrl-] quits"
+// Colors, from Everforest (hard), the theme the rest of the setup uses.
+const (
+	colBackdrop = "1e2326" // bg_dim: around the picture and under the status line
+	colFrame    = "414b50" // bg3
+	colText     = "ddd0b4" // fg
+	colMuted    = "859289" // grey1
+	colGood     = "a7c080" // green
+	colSlow     = "dbbc7f" // yellow
+	colDone     = "e69875" // orange
+)
+
+func rgb(hex string) string {
+	var r, g, b int
+	fmt.Sscanf(hex, "%02x%02x%02x", &r, &g, &b)
+	return fmt.Sprintf("%d;%d;%d", r, g, b)
+}
+func fg(hex string) string { return "\x1b[38;2;" + rgb(hex) + "m" }
+func bg(hex string) string { return "\x1b[48;2;" + rgb(hex) + "m" }
+
+// frame draws a rounded line one cell outside the picture.
+func (s *screen) frame(b *bytes.Buffer) {
+	top, left := s.offR, s.offC // 1-based rows and columns of the frame
+	line := strings.Repeat("─", s.cols)
+	b.WriteString(fg(colFrame))
+	fmt.Fprintf(b, "\x1b[%d;%dH╭%s╮", top, left, line)
+	for r := 1; r <= s.crows; r++ {
+		fmt.Fprintf(b, "\x1b[%d;%dH│\x1b[%d;%dH│", top+r, left, top+r, left+s.cols+1)
 	}
-	if s.degraded {
-		keys = "1× (slow link) · " + keys
-	}
-	line := fmt.Sprintf(" %s · %d×%d · %.0f updates/s · %.0f KB/s · %s ",
-		s.host, s.fb.W, s.fb.H, float64(s.frames)/max(secs, 1), float64(s.bytesSent)/1024/max(secs, 1), keys)
-	s.write([]byte(fmt.Sprintf("\x1b7\x1b[%d;1H\x1b[2K\x1b[7m%s\x1b[0m\x1b8", s.rows, line)))
+	fmt.Fprintf(b, "\x1b[%d;%dH╰%s╯", top+s.crows+1, left, line)
 }
 
-func view(c *rfbConn, fb *framebuffer, host string, density int) error {
+// doneLabel is the button that ends the view, for a phone or iPad where
+// Ctrl-] is hard to type.
+const doneLabel = " ✕ Done "
+
+// hitDone says whether a tap or click landed on the Done button.
+func (s *screen) hitDone(ev event) bool {
+	if !ev.mouse || !ev.press || ev.motion || ev.button != 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ch > 0 && ev.y/s.ch == s.rows-1 && s.doneCol > 0 && ev.x/s.cw >= s.doneCol-1
+}
+
+func (s *screen) status() {
+	secs := time.Since(s.since).Seconds()
+	kbs := float64(s.bytesSent) / 1024 / max(secs, 1)
+	dot := colGood
+	if s.degraded {
+		dot = colSlow
+	}
+	name := " ● " + s.host
+	// The details, longest first; the first that fits is shown.
+	var details []string
+	if s.mac {
+		details = append(details, fmt.Sprintf("%d×%d · %.0f/s · %.0f KB/s · ⌃⌥key = ⌘key", s.fb.W, s.fb.H, float64(s.frames)/max(secs, 1), kbs))
+	}
+	details = append(details,
+		fmt.Sprintf("%d×%d · %.0f/s · %.0f KB/s", s.fb.W, s.fb.H, float64(s.frames)/max(secs, 1), kbs),
+		fmt.Sprintf("%.0f KB/s", kbs), "")
+	if s.degraded { // say so, when there's room
+		details = append([]string{"1× slow link · " + details[0]}, details...)
+	}
+	width := func(t string) int { return len([]rune(t)) }
+	room := s.paneCols - width(name) - width(doneLabel) - 1
+	if room < 0 { // too narrow even for the name: just the button
+		name = ""
+		room = s.paneCols - width(doneLabel) - 1
+	}
+	detail := ""
+	for _, d := range details {
+		if d == "" || width(d)+3 <= room {
+			detail = d
+			break
+		}
+	}
+	gap := max(0, room-width(detail)-boolInt(detail != "")*3)
+	s.doneCol = s.paneCols - width(doneLabel) // 1-based first cell of the button
+	var b strings.Builder
+	fmt.Fprintf(&b, "\x1b7\x1b[%d;1H%s\x1b[2K", s.rows, bg(colBackdrop))
+	if name != "" {
+		b.WriteString(fg(dot) + " ●" + fg(colText) + strings.TrimPrefix(name, " ●"))
+	}
+	if detail != "" {
+		b.WriteString(fg(colMuted) + "   " + detail)
+	}
+	b.WriteString(strings.Repeat(" ", gap))
+	// No background of its own: Rex on the Mac stretches the last row's
+	// colours into the padding below it, so a shaded button bled downward.
+	b.WriteString(fg(colDone) + "\x1b[1m" + doneLabel + "\x1b[22m" + " ")
+	b.WriteString("\x1b[0m\x1b8")
+	s.write([]byte(b.String()))
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// maxDraws caps draws a second. Glance is for a quick fix, not for
+// watching video, and fewer, fuller draws travel better on a slow link.
+const maxDraws = 8
+
+func view(c *rfbConn, fb *framebuffer, host string, density, bits int) error {
 	fd := int(os.Stdin.Fd())
 	old, err := term.MakeRaw(fd)
 	if err != nil {
 		return fmt.Errorf("look needs a terminal (or use --snapshot): %w", err)
 	}
 	defer term.Restore(fd, old)
-	s := &screen{out: os.Stdout, fb: fb, host: host, density: density, mac: c.Mac, since: time.Now()}
+	s := &screen{out: os.Stdout, fb: fb, host: host, density: density, bits: bits, mac: c.Mac, since: time.Now()}
 	openLog(host)
-	glog.printf("screen %dx%d, mac=%v, density %d", fb.W, fb.H, c.Mac, density)
+	glog.printf("screen %dx%d, mac=%v, density %d, %d bits a channel", fb.W, fb.H, c.Mac, density, bits)
 	os.Stdout.WriteString("\x1b]2;Glance: " + host + "\x07") // the pane's title
-	os.Stdout.WriteString("\x1b[?25l")                       // hide the cursor
-	defer os.Stdout.WriteString("\x1b_Ga=d,d=I,i=1,q=2\x1b\\\x1b[?25h\x1b[H\x1b[2J")
+	os.Stdout.WriteString("\x1b[?25l\x1b[?7l")               // hide the cursor, no line wrap
+	defer os.Stdout.WriteString("\x1b_Ga=d,d=I,i=1,q=2\x1b\\\x1b[0m\x1b[?7h\x1b[?25h\x1b[H\x1b[2J")
 
 	quit := make(chan error, 2)
 	defer func() { glog.printf("view ended") }()
@@ -592,7 +752,7 @@ func view(c *rfbConn, fb *framebuffer, host string, density int) error {
 			evs, used := parseInput(pending, final)
 			pending = append(pending[:0], pending[used:]...)
 			for _, ev := range evs {
-				if ev.quit {
+				if ev.quit || s.hitDone(ev) {
 					quit <- nil
 					return false
 				}
@@ -688,6 +848,9 @@ func view(c *rfbConn, fb *framebuffer, host string, density int) error {
 	go func() {
 		tick := time.Now()
 		slow := 0
+		// Every 2 seconds with drawing, log what went out, to compare with
+		// what the link to the viewer can carry.
+		winStart, winBytes, winDraws, winRects := time.Now(), 0, 0, 0
 		for range wake {
 			dirtyMu.Lock()
 			rects, full := dirty, needFull
@@ -708,6 +871,14 @@ func view(c *rfbConn, fb *framebuffer, host string, density int) error {
 			}
 			sent := s.bytesSent - sent0
 			d := time.Since(t0)
+			winBytes += sent
+			winDraws++
+			winRects += len(rects)
+			if el := time.Since(winStart); el >= 2*time.Second {
+				glog.printf("out: %d KB/s, %d draws/s, %d rects, %d× (%dx%d drawn)",
+					int(float64(winBytes)/1024/el.Seconds()), int(float64(winDraws)/el.Seconds()+0.5), winRects, s.density, s.rW, s.rH)
+				winStart, winBytes, winDraws, winRects = time.Now(), 0, 0, 0
+			}
 			// Drawing is slow when the link to the screen you're looking at
 			// can't keep up: after a few slow draws in a row, draw at the
 			// pane's point size, a quarter of the data.
@@ -724,6 +895,9 @@ func view(c *rfbConn, fb *framebuffer, host string, density int) error {
 				slow = 0
 			}
 			s.mu.Unlock()
+			// A few draws a second at most; changes meanwhile pile up and
+			// go out together, newest picture only.
+			time.Sleep(time.Second/maxDraws - min(time.Second/maxDraws, time.Since(t0)))
 			if d > 250*time.Millisecond {
 				glog.printf("slow draw: %d rects, %d KB in %s", len(rects), sent/1024, d.Round(time.Millisecond))
 			}

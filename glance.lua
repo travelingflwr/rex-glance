@@ -93,6 +93,18 @@ local function managed(session_id)
   return false
 end
 
+-- caller_window is the tab the palette was run from. Rex keeps one active
+-- tab per session for every device, so on an iPad looking at one tab while
+-- the Mac last used another, "the active window" is the Mac's: name the tab.
+local function caller_window(ctx)
+  if not ctx then return nil end
+  if type(ctx.window_id) == "string" then return ctx.window_id end
+  if not (ctx.block_id and ctx.session_id) then return nil end
+  local ok, r = pcall(rex.call, "session.describe_block", { session_id = ctx.session_id, block_id = ctx.block_id })
+  if ok and type(r) == "table" and type(r.block) == "table" then return r.block.window_id end
+  return nil
+end
+
 -- caller_platform is the platform of the Rex app that ran the action.
 local function caller_platform(ctx)
   if not (ctx and ctx.client_id) then return nil end
@@ -171,9 +183,15 @@ local function glance(ctx)
   -- own instead.
   -- A session with no tabs left has no window to float over: then, and on
   -- any other failure, Glance gets a session of its own.
+  do -- what the palette said, for working out where floaters land
+    local keys = {}
+    for k, v in pairs(ctx or {}) do if type(v) ~= "table" then keys[#keys + 1] = k .. "=" .. tostring(v) end end
+    table.sort(keys)
+    rex.log("info", "glance: ctx " .. table.concat(keys, " ") .. " -> window " .. tostring(caller_window(ctx)))
+  end
   if ctx and ctx.session_id and not managed(ctx.session_id) then
-    local r, err = rex.session.new_layer{ session_id = ctx.session_id, bounds = { 0.05, 0.05, 0.9, 0.9 },
-      focus = true, layout = { block = block } }
+    local r, err = rex.session.new_layer{ session_id = ctx.session_id, window_id = caller_window(ctx),
+      bounds = { 0.05, 0.05, 0.9, 0.9 }, focus = true, layout = { block = block } }
     if err then
       rex.log("info", "glance: no floater here (" .. tostring(err) .. "); opening a session of its own")
       return own_session(block, label, ctx)
