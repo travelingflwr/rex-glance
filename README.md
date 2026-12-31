@@ -1,12 +1,18 @@
 # rex-glance
 
-Jump onto another machine's screen from a [Rex](https://www.superlogical.com/rex) pane, fast, to do something by hand.
+A quick glance at another machine's screen, without leaving [Rex](https://www.superlogical.com/rex).
+
+You're working in Rex and something on another machine needs its screen for a minute. Open it in a pane, do the thing, close it, and carry on where you were.
 
 ## What it's for
 
-The moments when a terminal isn't enough and you need the screen for a minute: a stuck dialog to click, a login window, a setting that only has a GUI, a quick look at what's showing. You open it, do the thing, and close it.
+**Quick glances while you work in Rex:** a stuck dialog to click, a login window, a setting that only has a GUI, a look at what's showing.
 
-It is **not** a remote desktop to work in all day, and not for video. **Glance is for quick fixes: get in, do the thing, get out.** To stay usable on a phone over cellular, it trades picture quality for speed (fewer colours, and with `--slow` lower resolution too), so long sessions aren't pleasant and aren't the point. For that, use a real screen-sharing app ([rootshell](https://github.com/kitknox/rootshell), Screen Sharing.app).
+**It isn't meant for full-time screen sharing.** Glance trades picture quality for speed so it stays usable on a phone over cellular, and it has no sound, file transfer or smooth video. If you'll be working on the other screen for a while, more complete apps do that much better:
+
+- [Echo](https://github.com/theiskaa/echo): Mac, iPhone, iPad and Omarchy, with a sharp picture, sound and files. It's installed on both ends.
+- [rootshell](https://github.com/kitknox/rootshell): a terminal with a VNC client built in.
+- Screen Sharing, which comes with macOS.
 
 ## What it values
 
