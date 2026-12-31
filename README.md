@@ -105,6 +105,8 @@ rex-glance probe                        # what this terminal can do
 - **Fewer colours.** Each channel is drawn with 32 shades instead of 256 (16 with `--slow`). For screens of text and windows it looks the same, and compresses to about a third: a full 1920×1080 frame is about 0.4 MB instead of 1.4 MB.
 - **A few draws a second at most.** Changes in between go out together, as the newest picture.
 - **It adapts.** If drawing keeps taking more than a quarter of a second, it drops from 2× to 1×, and the status line says so.
+- **It sharpens when still.** Once the screen has been quiet for a moment, what went out coarse is drawn again: `--slow` gets its colours back a few tiles at a time, and a picture that dropped to 1× returns to 2× if the link can carry that in under 0.7 seconds. The next big change goes out coarse again. A blinking cursor doesn't hold this back.
+- **Clicks don't wait for drawing.** Input goes to the machine even while a slow draw is on its way to you.
 
 ## When something's wrong
 
@@ -125,6 +127,8 @@ rex-glance probe                        # what this terminal can do
 ## Credit
 
 The RFB and Apple Screen Sharing details follow [rootshell-vnc](https://github.com/kitknox/rootshell-vnc) by Kit Knox (MIT), the VNC client inside rootshell, which is also where the Ctrl+Option-as-⌘ idea comes from.
+
+Sharpening when still follows the rules in [Echo](https://github.com/theiskaa/echo) by theiskaa (MIT).
 
 ## License
 

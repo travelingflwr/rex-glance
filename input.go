@@ -254,7 +254,18 @@ func vncButton(button int) byte {
 
 // mouseState turns terminal mouse reports into VNC pointer events, keeping
 // which buttons are held between them.
-type mouseState struct{ held byte }
+type mouseState struct {
+	held byte
+	x, y int // where the pointer last was, on the machine's screen
+}
+
+// letGo releases any button still held, for quitting mid-drag.
+func (m *mouseState) letGo(c *rfbConn) {
+	if m.held != 0 {
+		m.held = 0
+		c.pointer(0, m.x, m.y)
+	}
+}
 
 // pointer returns the button masks to send for ev, in order: a wheel turn
 // is a press and a release; a click or drag is the mask now held.

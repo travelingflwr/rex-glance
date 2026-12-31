@@ -66,6 +66,8 @@ func dial(host string, port int) (io.ReadWriteCloser, error) {
 
 func sshTunnel(host string, port int) (io.ReadWriteCloser, error) {
 	cmd := exec.Command("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+		// A dead link ends the view in about 15 seconds rather than freezing it.
+		"-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
 		"-W", fmt.Sprintf("localhost:%d", port), host)
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -311,6 +313,10 @@ type screen struct {
 	since    time.Time
 	mac      bool // a Mac: Ctrl+Option sends ⌘
 	degraded bool // dropped to 1× because drawing was slow
+
+	pos     atomic.Pointer[place] // where the picture sits, for input
+	img     int                   // the kitty image on screen, 1 or 2 (0 before the first)
+	sharpen sharpening
 }
 
 // layout fits the remote screen into the pane, keeping its shape and leaving
@@ -350,6 +356,8 @@ func (s *screen) layout() {
 	}
 	s.rW, s.rH = min(s.fb.W, s.imgW*d), min(s.fb.H, s.imgH*d)
 	s.buildMaps()
+	s.sharpen.oneX = cw >= 14
+	s.place()
 }
 
 // buildMaps works out, once per layout, which screen pixels each drawn pixel
@@ -389,12 +397,13 @@ func (s *screen) sampleOut(ox, oy, ow, oh int) []byte {
 	pix := make([]byte, ow*oh*3)
 	i := 0
 	W := s.fb.W
+	src := s.source8()
 	for y := oy; y < oy1; y++ {
 		y0, y1 := s.ys0[y], s.ys1[y]
 		for x := ox; x < ox1; x++ {
 			x0, x1 := s.xs0[x], s.xs1[x]
 			if y1-y0 == 1 && x1-x0 == 1 {
-				copy(pix[i:i+3], s.fb.Pix[(y0*W+x0)*3:])
+				copy(pix[i:i+3], src[(y0*W+x0)*3:])
 				i += 3
 				continue
 			}
@@ -402,9 +411,9 @@ func (s *screen) sampleOut(ox, oy, ow, oh int) []byte {
 			for yy := y0; yy < y1; yy++ {
 				row := (yy*W + x0) * 3
 				for xx := x0; xx < x1; xx++ {
-					sr += int(s.fb.Pix[row])
-					sg += int(s.fb.Pix[row+1])
-					sb += int(s.fb.Pix[row+2])
+					sr += int(src[row])
+					sg += int(src[row+1])
+					sb += int(src[row+2])
 					row += 3
 					n++
 				}
@@ -413,8 +422,17 @@ func (s *screen) sampleOut(ox, oy, ow, oh int) []byte {
 			i += 3
 		}
 	}
-	reduceColours(pix, s.bits)
 	return pix
+}
+
+// source8 is the pixels to draw from: the copy in shown, so what's drawn and
+// what's remembered as drawn are the same even while the reader is writing
+// the next update into the framebuffer.
+func (s *screen) source8() []byte {
+	if len(s.shown) == len(s.fb.Pix) {
+		return s.shown
+	}
+	return s.fb.Pix
 }
 
 // reduceColours keeps the top bits of each channel, copying them into the
@@ -442,31 +460,58 @@ func deflate(b []byte) []byte {
 	return buf.Bytes()
 }
 
-// full draws the whole picture as image 1, replacing any earlier one.
+// full clears the pane and draws everything again.
 func (s *screen) full() {
 	s.layout()
-	_, _, w, h, pix := s.sample(Rect{0, 0, s.fb.W, s.fb.H})
-	s.shown = append(s.shown[:0], s.fb.Pix...)
 	var b bytes.Buffer
-	b.WriteString("\x1b_Ga=d,d=I,i=1,q=2\x1b\\")
+	b.WriteString(dropImages)
 	// The whole pane in the backdrop color, then the frame, then the picture.
 	b.WriteString(bg(colBackdrop) + "\x1b[H\x1b[2J")
 	if s.framed {
 		s.frame(&b)
 	}
-	fmt.Fprintf(&b, "\x1b[%d;%dH", s.offR+1, s.offC+1)
-	kitty(&b, fmt.Sprintf("a=T,i=1,f=24,s=%d,v=%d,c=%d,r=%d,o=z,q=2,C=1", w, h, s.cols, s.crows), deflate(pix))
+	if s.img == 0 {
+		s.img = 1
+	}
+	s.picture(&b)
 	b.WriteString("\x1b[0m")
 	s.write(b.Bytes())
 	s.status()
 }
 
-// patch redraws what changed, as edits of image 1 in place. The changes are
+// swap draws the picture again at the density now set, over the one on
+// screen, which goes only once the new one is there, so nothing blinks.
+func (s *screen) swap() {
+	s.layout()
+	old := max(s.img, 1)
+	s.img = 3 - old
+	var b bytes.Buffer
+	b.WriteString("\x1b7")
+	s.picture(&b)
+	fmt.Fprintf(&b, "\x1b_Ga=d,d=I,i=%d,q=2\x1b\\\x1b8", old)
+	s.write(b.Bytes())
+	s.status()
+}
+
+// dropImages deletes both pictures swap goes between.
+const dropImages = "\x1b_Ga=d,d=I,i=1,q=2\x1b\\\x1b_Ga=d,d=I,i=2,q=2\x1b\\"
+
+// picture adds the whole picture to b, as image img.
+func (s *screen) picture(b *bytes.Buffer) {
+	s.shown = append(s.shown[:0], s.fb.Pix...)
+	pix := s.sampleOut(0, 0, s.rW, s.rH)
+	reduceColours(pix, s.bits)
+	data := deflate(pix)
+	s.sharpen.drewAll(s, len(data))
+	fmt.Fprintf(b, "\x1b[%d;%dH", s.offR+1, s.offC+1)
+	kitty(b, fmt.Sprintf("a=T,i=%d,f=24,s=%d,v=%d,c=%d,r=%d,o=z,q=2,C=1", s.img, s.rW, s.rH, s.cols, s.crows), data)
+}
+
+// patch redraws what changed, as edits of the image in place. The changes are
 // marked on a grid of 32-pixel tiles of the drawn picture, and each run of
 // changed tiles along a row is redrawn as one rectangle: a blinking cursor,
 // a clock and some typing cost a few tiles, not a box around all three.
 func (s *screen) patch(changed []Rect) {
-	const tile = 32
 	cols, rows := (s.rW+tile-1)/tile, (s.rH+tile-1)/tile
 	if cols == 0 || rows == 0 {
 		return
@@ -499,11 +544,46 @@ func (s *screen) patch(changed []Rect) {
 	} else {
 		s.shown = append(s.shown[:0], s.fb.Pix...)
 	}
+	n := 0
+	for _, m := range marked {
+		n += boolInt(m)
+	}
+	if n == 0 {
+		return
+	}
+	if s.sharpen.changed(s, n, len(marked)) {
+		s.density, s.degraded = 1, true
+		s.swap()
+		s.frames++
+		return
+	}
+	// A small change, like a typed letter, costs little at full colour.
+	bits := s.bits
+	if bits != 0 && n <= smallChange {
+		bits = max(bits, fineBits)
+	}
 	var b bytes.Buffer
+	s.drawTiles(&b, marked, bits, true, 0)
+	s.write(b.Bytes())
+	s.frames++
+}
+
+// tile is the side of the squares changes are tracked in, in drawn pixels.
+const tile = 32
+
+// drawTiles adds the marked tiles to b, each run along a row as one
+// rectangle, unmarking them as it goes. fresh takes their pixels from the
+// framebuffer first; without it they're what is already shown, drawn again.
+// It stops once b holds limit bytes; 0 is no limit.
+func (s *screen) drawTiles(b *bytes.Buffer, marked []bool, bits int, fresh bool, limit int) {
+	cols, rows := (s.rW+tile-1)/tile, (s.rH+tile-1)/tile
 	for ty := 0; ty < rows; ty++ {
 		for tx := 0; tx < cols; tx++ {
 			if !marked[ty*cols+tx] {
 				continue
+			}
+			if limit > 0 && b.Len() >= limit {
+				return
 			}
 			run := tx
 			for run+1 < cols && marked[ty*cols+run+1] {
@@ -511,14 +591,19 @@ func (s *screen) patch(changed []Rect) {
 			}
 			ox, oy := tx*tile, ty*tile
 			w, h := min((run+1)*tile, s.rW)-ox, min((ty+1)*tile, s.rH)-oy
+			if fresh {
+				s.remember(ox, oy, w, h)
+			}
 			pix := s.sampleOut(ox, oy, w, h)
-			kitty(&b, fmt.Sprintf("a=f,i=1,r=1,x=%d,y=%d,s=%d,v=%d,f=24,o=z,q=2", ox, oy, w, h), deflate(pix))
-			s.remember(ox, oy, w, h)
+			reduceColours(pix, bits)
+			kitty(b, fmt.Sprintf("a=f,i=%d,r=1,x=%d,y=%d,s=%d,v=%d,f=24,o=z,q=2", max(s.img, 1), ox, oy, w, h), deflate(pix))
+			for i := tx; i <= run; i++ {
+				marked[ty*cols+i] = false
+				s.sharpen.drewTile(ty*cols+i, bits)
+			}
 			tx = run
 		}
 	}
-	s.write(b.Bytes())
-	s.frames++
 }
 
 // source is the framebuffer area a drawn rectangle comes from.
@@ -550,23 +635,49 @@ func (s *screen) remember(ox, oy, w, h int) {
 }
 
 func (s *screen) write(b []byte) {
+	t0 := time.Now()
 	s.out.Write(b)
 	s.bytesSent += len(b)
+	s.sharpen.wrote(len(b), time.Since(t0))
+}
+
+// place is where the picture and the Done button are. Input reads it without
+// the screen's lock, which is held while a draw goes out: a click never
+// waits behind a slow one.
+type place struct {
+	imgW, imgH, fbW, fbH   int
+	offC, offR, cw, ch     int
+	rows, paneCols, doneAt int
+}
+
+func (s *screen) place() {
+	var fbW, fbH int
+	if s.fb != nil {
+		fbW, fbH = s.fb.W, s.fb.H
+	}
+	s.pos.Store(&place{s.imgW, s.imgH, fbW, fbH, s.offC, s.offR, s.cw, s.ch, s.rows, s.paneCols, s.doneCol})
+}
+
+func (s *screen) where() *place {
+	if s.pos.Load() == nil {
+		s.place()
+	}
+	return s.pos.Load()
 }
 
 // send passes one event to the machine: a mouse report mapped from the
 // picture to the screen, or a key with its modifiers pressed around it.
 func (s *screen) send(c *rfbConn, ms *mouseState, ev event) error {
 	if ev.mouse {
-		s.mu.Lock()
-		w, h, fbW, fbH := s.imgW, s.imgH, s.fb.W, s.fb.H
-		px, py := ev.x-s.offC*s.cw, ev.y-s.offR*s.ch
-		s.mu.Unlock()
+		p := s.where()
+		w, h, fbW, fbH := p.imgW, p.imgH, p.fbW, p.fbH
+		px, py := ev.x-p.offC*p.cw, ev.y-p.offR*p.ch
 		if !ev.motion && ev.press && (px < 0 || py < 0 || px >= w || py >= h) {
 			return nil // a click outside the picture (the frame, the status line) goes nowhere
 		}
 		x := clamp(px, 0, w-1) * fbW / max(w, 1)
 		y := clamp(py, 0, h-1) * fbH / max(h, 1)
+		ms.x, ms.y = x, y
 		for _, mask := range ms.pointer(ev) {
 			if err := c.pointer(mask, x, y); err != nil {
 				return err
@@ -642,9 +753,8 @@ func (s *screen) hitDone(ev event) bool {
 	if !ev.mouse || !ev.press || ev.motion || ev.button != 0 {
 		return false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.ch > 0 && ev.y/s.ch == s.rows-1 && s.doneCol > 0 && ev.x/s.cw >= s.doneCol-1
+	p := s.where()
+	return p.ch > 0 && ev.y/p.ch == p.rows-1 && p.doneAt > 0 && ev.x/p.cw >= p.doneAt-1
 }
 
 func (s *screen) status() {
@@ -681,6 +791,7 @@ func (s *screen) status() {
 	}
 	gap := max(0, room-width(detail)-boolInt(detail != "")*3)
 	s.doneCol = s.paneCols - width(doneLabel) // 1-based first cell of the button
+	s.place()
 	var b strings.Builder
 	fmt.Fprintf(&b, "\x1b7\x1b[%d;1H%s\x1b[2K", s.rows, bg(colBackdrop))
 	if name != "" {
@@ -716,11 +827,12 @@ func view(c *rfbConn, fb *framebuffer, host string, density, bits int) error {
 	}
 	defer term.Restore(fd, old)
 	s := &screen{out: os.Stdout, fb: fb, host: host, density: density, bits: bits, mac: c.Mac, since: time.Now()}
+	s.sharpen.density = density
 	openLog(host)
 	glog.printf("screen %dx%d, mac=%v, density %d, %d bits a channel", fb.W, fb.H, c.Mac, density, bits)
 	os.Stdout.WriteString("\x1b]2;Glance: " + host + "\x07") // the pane's title
 	os.Stdout.WriteString("\x1b[?25l\x1b[?7l")               // hide the cursor, no line wrap
-	defer os.Stdout.WriteString("\x1b_Ga=d,d=I,i=1,q=2\x1b\\\x1b[0m\x1b[?7h\x1b[?25h\x1b[H\x1b[2J")
+	defer os.Stdout.WriteString(dropImages + "\x1b[0m\x1b[?7h\x1b[?25h\x1b[H\x1b[2J")
 
 	quit := make(chan error, 2)
 	defer func() { glog.printf("view ended") }()
@@ -753,6 +865,7 @@ func view(c *rfbConn, fb *framebuffer, host string, density, bits int) error {
 			pending = append(pending[:0], pending[used:]...)
 			for _, ev := range evs {
 				if ev.quit || s.hitDone(ev) {
+					ms.letGo(c)
 					quit <- nil
 					return false
 				}
@@ -779,6 +892,7 @@ func view(c *rfbConn, fb *framebuffer, host string, density, bits int) error {
 				b, ok = <-chunks
 			}
 			if !ok {
+				ms.letGo(c)
 				quit <- nil
 				return
 			}
@@ -851,7 +965,22 @@ func view(c *rfbConn, fb *framebuffer, host string, density, bits int) error {
 		// Every 2 seconds with drawing, log what went out, to compare with
 		// what the link to the viewer can carry.
 		winStart, winBytes, winDraws, winRects := time.Now(), 0, 0, 0
-		for range wake {
+		for {
+			// With nothing new, use the quiet to sharpen what went out coarse.
+			var quiet <-chan time.Time
+			s.mu.Lock()
+			if s.sharpen.wanted(s) {
+				quiet = time.After(100 * time.Millisecond)
+			}
+			s.mu.Unlock()
+			select {
+			case <-wake:
+			case <-quiet:
+				s.mu.Lock()
+				s.sharpen.step(s, time.Now())
+				s.mu.Unlock()
+				continue
+			}
 			dirtyMu.Lock()
 			rects, full := dirty, needFull
 			dirty, needFull = nil, false
@@ -887,11 +1016,10 @@ func view(c *rfbConn, fb *framebuffer, host string, density, bits int) error {
 			} else {
 				slow = 0
 			}
-			if slow >= 3 && s.density > 1 {
-				s.density, s.degraded = 1, true
+			if slow >= 3 && s.density > 1 && !s.sharpen.oneX {
+				s.density, s.degraded, s.sharpen.wasSlow = 1, true, true
 				glog.printf("drawing is slow (%s for %d KB): switching to 1×", d.Round(time.Millisecond), sent/1024)
-				s.full()
-				s.status()
+				s.swap()
 				slow = 0
 			}
 			s.mu.Unlock()
