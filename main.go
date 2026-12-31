@@ -13,7 +13,8 @@ For quick fixes, not long sessions: it trades picture quality for speed.
   rex-glance look <machine> [--user U] [--ask] [--fast | --slow] [--snapshot out.png]
                        that machine's screen here: click, scroll and type
                        on it. On a Mac, Ctrl+Option+key sends ⌘key.
-                       Ctrl-] or the Done button quits
+                       Ctrl-] or the Done button quits. − and + on the status
+                       line zoom, and so does Ctrl with the wheel
   rex-glance look --choose Name=host …
                        ask in this window which machine, then look
   rex-glance reach <machine>

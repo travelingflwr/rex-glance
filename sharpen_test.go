@@ -17,7 +17,7 @@ func testScreen(out *bytes.Buffer, w, h, bits int) *screen {
 	s := &screen{out: out, fb: newFramebuffer(w, h), rW: w, rH: h, bits: bits, img: 1}
 	s.buildMaps()
 	s.shown = append([]byte(nil), s.fb.Pix...)
-	s.sharpen.drewAll(s, 1000)
+	s.sharpen.drewAll(s, 1000, w*h, make([]bool, ((w+tile-1)/tile)*((h+tile-1)/tile)))
 	for i := range s.sharpen.rough {
 		s.sharpen.rough[i] = false
 	}
@@ -99,7 +99,7 @@ func TestBackTo2xOnlyWhenTheLinkCan(t *testing.T) {
 			t.Errorf("%s: %d×, want %d×", c.name, s.density, c.want)
 		}
 		if c.want == 2 { // the new picture is there before the old one goes
-			put, del := bytes.Index(out.Bytes(), []byte("a=T,i=2")), bytes.Index(out.Bytes(), []byte("a=d,d=I,i=1"))
+			put, del := bytes.Index(out.Bytes(), []byte("a=p,i=2")), bytes.Index(out.Bytes(), []byte("a=d,d=I,i=1"))
 			if put < 0 || del < put {
 				t.Errorf("%s: new picture at %d, old deleted at %d", c.name, put, del)
 			}

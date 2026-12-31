@@ -29,19 +29,21 @@ type sharpening struct {
 	lastChange, lastBig time.Time
 
 	// The link's speed, in bytes a second, from the last write that had to
-	// wait for it, and the size of the last whole picture at its density.
+	// wait for it, and the size of the last picture as sent, for the
+	// pixels of it in view.
 	rate      float64
 	rateAt    time.Time
 	fullBytes int
 	fullPix   int
 }
 
-func (h *sharpening) drewAll(s *screen, n int) {
-	h.rough = make([]bool, ((s.rW+tile-1)/tile)*((s.rH+tile-1)/tile))
+// drewAll notes a new picture: n bytes for the pix pixels in view.
+func (h *sharpening) drewAll(s *screen, n, pix int, inView []bool) {
+	h.rough = make([]bool, len(inView))
 	for i := range h.rough {
-		h.rough[i] = s.bits != 0 && s.bits < fineBits
+		h.rough[i] = inView[i] && s.bits != 0 && s.bits < fineBits
 	}
-	h.fullBytes, h.fullPix = n, s.rW*s.rH
+	h.fullBytes, h.fullPix = n, pix
 	h.lastChange = time.Now()
 	h.lastBig = h.lastChange
 }
@@ -64,8 +66,7 @@ func (h *sharpening) seconds(pix int, now time.Time) float64 {
 	if h.rate == 0 || h.fullPix == 0 || now.Sub(h.rateAt) > rateLasts {
 		return 0
 	}
-	// Base64 makes it a third larger on the wire.
-	return float64(h.fullBytes) * 4 / 3 * float64(pix) / float64(h.fullPix) / h.rate
+	return float64(h.fullBytes) * float64(pix) / float64(h.fullPix) / h.rate
 }
 
 // changed notes that n of the picture's tiles changed. It says whether to
@@ -80,9 +81,9 @@ func (h *sharpening) changed(s *screen, n, of int) (coarse bool) {
 	return h.wasSlow && s.density > 1 && !h.oneX && h.seconds(h.fullPix, now) > 0.25
 }
 
-func (h *sharpening) hasRough() bool {
-	for _, r := range h.rough {
-		if r {
+func anyOf(tiles []bool) bool {
+	for _, t := range tiles {
+		if t {
 			return true
 		}
 	}
@@ -91,28 +92,40 @@ func (h *sharpening) hasRough() bool {
 
 // wanted says whether anything on screen could be sharper.
 func (h *sharpening) wanted(s *screen) bool {
-	return h.hasRough() || s.degraded && !h.oneX && s.density < h.density
+	return anyOf(h.rough) || anyOf(s.blank) || s.degraded && !h.oneX && s.density < h.density
 }
 
 // step sharpens a little, if it has been quiet long enough.
 func (h *sharpening) step(s *screen, now time.Time) {
-	if now.Sub(h.lastChange) < stillFor {
+	if now.Sub(h.lastChange) < stillFor || s.mapW != s.fb.W || s.mapH != s.fb.H {
 		return
 	}
-	if h.hasRough() {
+	if anyOf(h.rough) {
 		var b bytes.Buffer
 		s.drawTiles(&b, h.rough, fineBits, false, stepBytes)
 		s.write(b.Bytes())
 		return
 	}
-	if !h.wanted(s) || now.Sub(h.lastBig) < calmFor {
+	if !(s.degraded && !h.oneX && s.density < h.density) {
+		// Zoomed in, fill in what's out of sight, so moving there is instant.
+		if anyOf(s.blank) {
+			var b bytes.Buffer
+			s.drawTiles(&b, s.blank, max(s.bits, fineBits), true, stepBytes)
+			s.write(b.Bytes())
+		}
 		return
 	}
-	pix := min(s.fb.W, s.imgW*h.density) * min(s.fb.H, s.imgH*h.density)
+	if now.Sub(h.lastBig) < calmFor {
+		return
+	}
+	pix := min(int(s.view.w), s.imgW*h.density) * min(int(s.view.h), s.imgH*h.density)
+	if s.view.w == 0 {
+		pix = min(s.fb.W, s.imgW*h.density) * min(s.fb.H, s.imgH*h.density)
+	}
 	if h.seconds(pix, now) > swapBudget {
 		return
 	}
 	s.density, s.degraded = h.density, false
-	s.swap()
+	s.show()
 	glog.printf("still: back to %d×", s.density)
 }

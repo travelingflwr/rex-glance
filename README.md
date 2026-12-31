@@ -75,6 +75,16 @@ The first time, it asks for the password with typing hidden, and offers to keep 
 | **Ctrl+Option+key** | On a Mac, that key with ⌘: Ctrl+Option+Space is Spotlight, Ctrl+Option+C is copy. Rex keeps ⌘ itself for its own shortcuts. On Linux, Ctrl+Alt stays Ctrl+Alt |
 | **Ctrl-]**, or tap **✕ Done** | Quit. Ctrl-] is the telnet key; Done, at the right end of the status line, is for a phone or iPad, where Ctrl-] is hard to type |
 
+### Zoom
+
+For small text, or a small pane:
+
+- **− and +** on the status line zoom out and in. From the whole screen, + goes to where you last clicked.
+- **Ctrl and the scroll wheel** zoom around the pointer. (Ctrl-scroll itself no longer reaches the machine.)
+- **To move around,** rest the mouse near an edge of the picture and it glides that way. On a touch screen, tap near an edge: the tap goes through, then the view slides over.
+
+Zoom stops at 100% on the way past, and goes up to 200%.
+
 The mouse works as you'd expect: clicks, drags, right-click, the scroll wheel and hover. Rex reports the pointer per pixel, so a click lands where you point.
 
 ### From the command line
@@ -106,6 +116,7 @@ rex-glance probe                        # what this terminal can do
 - **A few draws a second at most.** Changes in between go out together, as the newest picture.
 - **It adapts.** If drawing keeps taking more than a quarter of a second, it drops from 2× to 1×, and the status line says so.
 - **It sharpens when still.** Once the screen has been quiet for a moment, what went out coarse is drawn again: `--slow` gets its colours back a few tiles at a time, and a picture that dropped to 1× returns to 2× if the link can carry that in under 0.7 seconds. The next big change goes out coarse again. A blinking cursor doesn't hold this back.
+- **Moving a zoomed view is nearly free.** The whole screen is one image, and the pane shows a crop of it. Parts you haven't looked at are filled in while it's quiet, and changes out of sight wait until you go there.
 - **It reconnects in place.** If the connection drops, the last picture stays up, the status line says *Reconnecting…*, and Glance tries again for 2 minutes. Clicks and keys made meanwhile are dropped, not saved up, so nothing lands in the wrong place. Done and Ctrl-] still work.
 - **Clicks don't wait for drawing.** Input goes to the machine even while a slow draw is on its way to you.
 
@@ -123,13 +134,14 @@ rex-glance probe                        # what this terminal can do
 - ✓ Look, poke, and Glance at… from the palette, on a Mac and an iPad
 - ✓ ⌘ for Macs (Ctrl+Option)
 - ✓ Fast on macOS Screen Sharing (only real change is sent)
-- **Next:** zoom around the pointer for small screens; 16-bit colour for slow links; Windows machines
+- ✓ Sharper when still, reconnecting in place, and zoom
+- **Next:** copy and paste text; 16-bit colour for slow links; Windows machines
 
 ## Credit
 
 The RFB and Apple Screen Sharing details follow [rootshell-vnc](https://github.com/kitknox/rootshell-vnc) by Kit Knox (MIT), the VNC client inside rootshell, which is also where the Ctrl+Option-as-⌘ idea comes from.
 
-Sharpening when still follows the rules in [Echo](https://github.com/theiskaa/echo) by theiskaa (MIT).
+Sharpening when still, and zoom's stops and edge glide, follow the rules in [Echo](https://github.com/theiskaa/echo) by theiskaa (MIT).
 
 ## License
 

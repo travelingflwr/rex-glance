@@ -136,6 +136,14 @@ func TestSendMapsThePictureToTheScreen(t *testing.T) {
 	if w.Len() != 0 {
 		t.Fatal("a click below the picture was sent")
 	}
+	// Nor does letting go there, or passing over it: the pointer would jump to
+	// the screen's edge, and a corner can do things of its own.
+	ms.held = 0
+	s.send(c, ms, event{mouse: true, x: 10, y: 60, button: 0})
+	s.send(c, ms, event{mouse: true, x: 10, y: 60, button: 3, motion: true, press: true})
+	if w.Len() != 0 {
+		t.Fatal("the pointer moved from below the picture")
+	}
 	// Ctrl-C: Control down, c down, c up, Control up.
 	w.Reset()
 	s.send(c, ms, event{keysym: 'c', ctrl: true})

@@ -344,6 +344,22 @@ type screen struct {
 
 	down bool // the connection dropped; the picture is the last one
 
+	// Zoom: aim is the view drawn, and view the part of the machine's screen
+	// it shows. fit is Fit's scale, and availW×availH the room for a picture.
+	aim            aim
+	view           viewport
+	fit            float64
+	availW, availH int
+	outCol         int           // the first cell of the zoom buttons, 0 when there's no room
+	moved          chan struct{} // wakes the mover
+	pmu            sync.Mutex    // guards pan and the mouse's state; never held while drawing
+	pan            pan
+	// behind marks tiles that aren't as they should be: out of sight, they
+	// wait until they're looked at. blank are those never drawn at all.
+	behind, blank  []bool
+	drawnW, drawnH int // the size of the image on screen
+	mapW, mapH     int // the machine's screen size the maps are for
+
 	pos     atomic.Pointer[place] // where the picture sits, for input
 	img     int                   // the kitty image on screen, 1 or 2 (0 before the first)
 	sharpen sharpening
@@ -372,6 +388,10 @@ func (s *screen) layout() {
 	}
 	availW, availH := float64((cols-2*m)*cw), float64((rows-1-2*m)*ch)
 	scale := min(availW/float64(s.fb.W), availH/float64(s.fb.H))
+	s.fit, s.availW, s.availH = scale, int(availW), int(availH)
+	if s.aim.scale > scale {
+		scale = s.aim.scale
+	}
 	c := clamp(int(float64(s.fb.W)*scale/float64(cw)+0.5), 1, cols-2*m)
 	r := clamp(int(float64(s.fb.H)*scale/float64(ch)+0.5), 1, rows-1-2*m)
 	s.cols, s.crows, s.rows, s.paneCols = c, r, rows, cols
@@ -384,7 +404,20 @@ func (s *screen) layout() {
 	if cw >= 14 {
 		d = 1
 	}
+	fbW, fbH := float64(s.fb.W), float64(s.fb.H)
 	s.rW, s.rH = min(s.fb.W, s.imgW*d), min(s.fb.H, s.imgH*d)
+	s.view = viewport{0, 0, fbW, fbH}
+	if scale > s.fit { // zoomed: the picture is of the whole screen, larger, and the pane shows part of it
+		s.rW, s.rH = min(s.fb.W, int(fbW*scale*float64(d)+0.5)), min(s.fb.H, int(fbH*scale*float64(d)+0.5))
+		if fbW*scale > availW {
+			s.view.w = min(fbW, float64(s.imgW)/scale)
+			s.view.x = min(max(s.aim.cx-s.view.w/2, 0), fbW-s.view.w)
+		}
+		if fbH*scale > availH {
+			s.view.h = min(fbH, float64(s.imgH)/scale)
+			s.view.y = min(max(s.aim.cy-s.view.h/2, 0), fbH-s.view.h)
+		}
+	}
 	s.buildMaps()
 	s.sharpen.oneX = cw >= 14
 	s.place()
@@ -401,6 +434,7 @@ func (s *screen) buildMaps() {
 		}
 		return a, b
 	}
+	s.mapW, s.mapH = s.fb.W, s.fb.H
 	s.xs0, s.xs1 = span(s.rW, s.fb.W)
 	s.ys0, s.ys1 = span(s.rH, s.fb.H)
 }
@@ -509,32 +543,41 @@ func (s *screen) full() {
 	s.status()
 }
 
-// swap draws the picture again at the density now set, over the one on
-// screen, which goes only once the new one is there, so nothing blinks.
-func (s *screen) swap() {
-	s.layout()
-	old := max(s.img, 1)
-	s.img = 3 - old
-	var b bytes.Buffer
-	b.WriteString("\x1b7")
-	s.picture(&b)
-	fmt.Fprintf(&b, "\x1b_Ga=d,d=I,i=%d,q=2\x1b\\\x1b8", old)
-	s.write(b.Bytes())
-	s.status()
-}
-
-// dropImages deletes both pictures swap goes between.
+// dropImages deletes both pictures show goes between.
 const dropImages = "\x1b_Ga=d,d=I,i=1,q=2\x1b\\\x1b_Ga=d,d=I,i=2,q=2\x1b\\"
 
-// picture adds the whole picture to b, as image img.
+// picture adds the whole picture to b, as image img, and shows it. Zoomed in,
+// only the tiles in view are drawn; the rest is left blank for later.
 func (s *screen) picture(b *bytes.Buffer) {
 	s.shown = append(s.shown[:0], s.fb.Pix...)
-	pix := s.sampleOut(0, 0, s.rW, s.rH)
-	reduceColours(pix, s.bits)
-	data := deflate(pix)
-	s.sharpen.drewAll(s, len(data))
-	fmt.Fprintf(b, "\x1b[%d;%dH", s.offR+1, s.offC+1)
-	kitty(b, fmt.Sprintf("a=T,i=%d,f=24,s=%d,v=%d,c=%d,r=%d,o=z,q=2,C=1", s.img, s.rW, s.rH, s.cols, s.crows), data)
+	s.drawnW, s.drawnH = s.rW, s.rH
+	cols, rows := s.grid()
+	s.behind, s.blank = make([]bool, cols*rows), make([]bool, cols*rows)
+	send := func(data []byte) {
+		kitty(b, fmt.Sprintf("a=t,i=%d,f=24,s=%d,v=%d,o=z,q=2", s.img, s.rW, s.rH), data)
+	}
+	if _, _, w, h := s.crop(); w == s.rW && h == s.rH {
+		pix := s.sampleOut(0, 0, s.rW, s.rH)
+		reduceColours(pix, s.bits)
+		data := deflate(pix)
+		s.sharpen.drewAll(s, len(data)*4/3, w*h, s.visible())
+		send(data)
+	} else {
+		pix := make([]byte, s.rW*s.rH*3)
+		for i := 0; i < len(pix); i += 3 {
+			pix[i], pix[i+1], pix[i+2] = 0x1e, 0x23, 0x26 // colBackdrop
+		}
+		send(deflate(pix))
+		vis := s.visible()
+		for i, v := range vis {
+			s.behind[i], s.blank[i] = !v, !v
+		}
+		s.sharpen.drewAll(s, 0, w*h, vis)
+		n := b.Len()
+		s.drawTiles(b, s.visible(), s.bits, true, 0)
+		s.sharpen.fullBytes = b.Len() - n
+	}
+	s.put(b)
 }
 
 // patch redraws what changed, as edits of the image in place. The changes are
@@ -542,9 +585,12 @@ func (s *screen) picture(b *bytes.Buffer) {
 // changed tiles along a row is redrawn as one rectangle: a blinking cursor,
 // a clock and some typing cost a few tiles, not a box around all three.
 func (s *screen) patch(changed []Rect) {
-	cols, rows := (s.rW+tile-1)/tile, (s.rH+tile-1)/tile
-	if cols == 0 || rows == 0 {
-		return
+	cols, rows := s.grid()
+	if cols == 0 || rows == 0 || s.mapW != s.fb.W || s.mapH != s.fb.H {
+		return // the screen just changed size: a full draw is on its way
+	}
+	if len(s.behind) != cols*rows {
+		s.behind, s.blank = make([]bool, cols*rows), make([]bool, cols*rows)
 	}
 	marked := make([]bool, cols*rows)
 	fx := float64(s.rW) / float64(s.fb.W)
@@ -574,16 +620,22 @@ func (s *screen) patch(changed []Rect) {
 	} else {
 		s.shown = append(s.shown[:0], s.fb.Pix...)
 	}
-	n := 0
-	for _, m := range marked {
-		n += boolInt(m)
+	// Out of sight, a change waits until it's looked at.
+	n, of := 0, 0
+	for i, v := range s.visible() {
+		if v {
+			of++
+			n += boolInt(marked[i])
+		} else if marked[i] {
+			marked[i], s.behind[i] = false, true
+		}
 	}
 	if n == 0 {
 		return
 	}
-	if s.sharpen.changed(s, n, len(marked)) {
+	if s.sharpen.changed(s, n, of) {
 		s.density, s.degraded = 1, true
-		s.swap()
+		s.show()
 		s.frames++
 		return
 	}
@@ -606,7 +658,7 @@ const tile = 32
 // framebuffer first; without it they're what is already shown, drawn again.
 // It stops once b holds limit bytes; 0 is no limit.
 func (s *screen) drawTiles(b *bytes.Buffer, marked []bool, bits int, fresh bool, limit int) {
-	cols, rows := (s.rW+tile-1)/tile, (s.rH+tile-1)/tile
+	cols, rows := s.grid()
 	for ty := 0; ty < rows; ty++ {
 		for tx := 0; tx < cols; tx++ {
 			if !marked[ty*cols+tx] {
@@ -628,6 +680,9 @@ func (s *screen) drawTiles(b *bytes.Buffer, marked []bool, bits int, fresh bool,
 			reduceColours(pix, bits)
 			kitty(b, fmt.Sprintf("a=f,i=%d,r=1,x=%d,y=%d,s=%d,v=%d,f=24,o=z,q=2", max(s.img, 1), ox, oy, w, h), deflate(pix))
 			for i := tx; i <= run; i++ {
+				if fresh && ty*cols+i < len(s.behind) {
+					s.behind[ty*cols+i], s.blank[ty*cols+i] = false, false
+				}
 				marked[ty*cols+i] = false
 				s.sharpen.drewTile(ty*cols+i, bits)
 			}
@@ -675,17 +730,24 @@ func (s *screen) write(b []byte) {
 // the screen's lock, which is held while a draw goes out: a click never
 // waits behind a slow one.
 type place struct {
-	imgW, imgH, fbW, fbH   int
-	offC, offR, cw, ch     int
-	rows, paneCols, doneAt int
+	imgW, imgH, fbW, fbH int
+	offC, offR, cw, ch   int
+	rows, doneAt, outAt  int
+	availW, availH       int
+	fit                  float64
+	view                 viewport
 }
 
 func (s *screen) place() {
-	var fbW, fbH int
+	p := &place{imgW: s.imgW, imgH: s.imgH, offC: s.offC, offR: s.offR, cw: s.cw, ch: s.ch,
+		rows: s.rows, doneAt: s.doneCol, outAt: s.outCol, availW: s.availW, availH: s.availH, fit: s.fit, view: s.view}
 	if s.fb != nil {
-		fbW, fbH = s.fb.W, s.fb.H
+		p.fbW, p.fbH = s.fb.W, s.fb.H
 	}
-	s.pos.Store(&place{s.imgW, s.imgH, fbW, fbH, s.offC, s.offR, s.cw, s.ch, s.rows, s.paneCols, s.doneCol})
+	if p.view.w == 0 {
+		p.view = viewport{0, 0, float64(p.fbW), float64(p.fbH)}
+	}
+	s.pos.Store(p)
 }
 
 func (s *screen) where() *place {
@@ -700,14 +762,23 @@ func (s *screen) where() *place {
 func (s *screen) send(c *rfbConn, ms *mouseState, ev event) error {
 	if ev.mouse {
 		p := s.where()
-		w, h, fbW, fbH := p.imgW, p.imgH, p.fbW, p.fbH
 		px, py := ev.x-p.offC*p.cw, ev.y-p.offR*p.ch
-		if !ev.motion && ev.press && (px < 0 || py < 0 || px >= w || py >= h) {
-			return nil // a click outside the picture (the frame, the status line) goes nowhere
+		s.pmu.Lock()
+		defer s.pmu.Unlock()
+		if (ms.held == 0 || ev.press && !ev.motion) && (px < 0 || py < 0 || px >= p.imgW || py >= p.imgH) {
+			// Outside the picture (the frame, the status line) nothing goes to
+			// the machine, unless it's a drag that started inside.
+			s.pan.inside = false
+			return nil
 		}
-		x := clamp(px, 0, w-1) * fbW / max(w, 1)
-		y := clamp(py, 0, h-1) * fbH / max(h, 1)
-		ms.x, ms.y = x, y
+		x, y := p.toMachine(px, py)
+		ms.x, ms.y, ms.moved = x, y, true
+		s.pan.ms = ms
+		defer func() {
+			if s.pan.note(p, ev, px, py); s.pan.want.scale != 0 {
+				s.nudge()
+			}
+		}()
 		for _, mask := range ms.pointer(ev) {
 			if err := c.pointer(mask, x, y); err != nil {
 				return err
@@ -787,6 +858,15 @@ func (s *screen) hitDone(ev event) bool {
 	return p.ch > 0 && ev.y/p.ch == p.rows-1 && p.doneAt > 0 && ev.x/p.cw >= p.doneAt-1
 }
 
+// letGo releases a button still held, for quitting mid-drag.
+func (s *screen) letGo(l *link, ms *mouseState) {
+	s.pmu.Lock()
+	defer s.pmu.Unlock()
+	if c := l.c.Load(); c != nil {
+		ms.letGo(c)
+	}
+}
+
 // setDown says on the status line whether the connection is down.
 func (s *screen) setDown(down bool) {
 	s.mu.Lock()
@@ -820,11 +900,22 @@ func (s *screen) status() {
 	if s.down {
 		details = []string{"Reconnecting…"}
 	}
+	if s.aim.scale > s.fit {
+		pct := fmt.Sprintf("%.0f%%", 100*s.aim.scale/s.where().unit())
+		for i, d := range details {
+			details[i] = strings.TrimSuffix(pct+" · "+d, " · ")
+		}
+	}
 	width := func(t string) int { return len([]rune(t)) }
-	room := s.paneCols - width(name) - width(doneLabel) - 1
+	zoom := ""
+	if s.paneCols >= 24 {
+		zoom = zoomOutLabel + zoomInLabel
+	}
+	right := width(zoom) + width(doneLabel)
+	room := s.paneCols - width(name) - right - 1
 	if room < 0 { // too narrow even for the name: just the button
 		name = ""
-		room = s.paneCols - width(doneLabel) - 1
+		room = s.paneCols - right - 1
 	}
 	detail := ""
 	for _, d := range details {
@@ -835,6 +926,10 @@ func (s *screen) status() {
 	}
 	gap := max(0, room-width(detail)-boolInt(detail != "")*3)
 	s.doneCol = s.paneCols - width(doneLabel) // 1-based first cell of the button
+	s.outCol = 0
+	if zoom != "" {
+		s.outCol = s.doneCol - width(zoom)
+	}
 	s.place()
 	var b strings.Builder
 	fmt.Fprintf(&b, "\x1b7\x1b[%d;1H%s\x1b[2K", s.rows, bg(colBackdrop))
@@ -847,6 +942,7 @@ func (s *screen) status() {
 	b.WriteString(strings.Repeat(" ", gap))
 	// No background of its own: Rex on the Mac stretches the last row's
 	// colours into the padding below it, so a shaded button bled downward.
+	b.WriteString(fg(colText) + zoom)
 	b.WriteString(fg(colDone) + "\x1b[1m" + doneLabel + "\x1b[22m" + " ")
 	b.WriteString("\x1b[0m\x1b8")
 	s.write([]byte(b.String()))
@@ -875,6 +971,7 @@ func view(l *link, fb *framebuffer, host string, density, bits int) error {
 	defer term.Restore(fd, old)
 	s := &screen{out: os.Stdout, fb: fb, host: host, density: density, bits: bits, mac: mac, since: time.Now()}
 	s.sharpen.density = density
+	s.moved = make(chan struct{}, 1)
 	openLog(host)
 	glog.printf("screen %dx%d, mac=%v, density %d, %d bits a channel", fb.W, fb.H, mac, density, bits)
 	os.Stdout.WriteString("\x1b]2;Glance: " + host + "\x07") // the pane's title
@@ -913,15 +1010,18 @@ func view(l *link, fb *framebuffer, host string, density, bits int) error {
 			pending = append(pending[:0], pending[used:]...)
 			for _, ev := range evs {
 				if ev.quit || s.hitDone(ev) {
-					if c := l.c.Load(); c != nil {
-						ms.letGo(c)
-					}
+					s.letGo(l, ms)
 					quit <- nil
 					return false
 				}
+				if s.zoomKey(ev) {
+					continue
+				}
 				c := l.c.Load()
-				if c != last {
-					last, ms.held = c, 0 // a held button went with its connection
+				if c != last { // a held button went with its connection
+					s.pmu.Lock()
+					last, ms.held = c, 0
+					s.pmu.Unlock()
 				}
 				if c == nil {
 					continue
@@ -949,9 +1049,7 @@ func view(l *link, fb *framebuffer, host string, density, bits int) error {
 				b, ok = <-chunks
 			}
 			if !ok {
-				if c := l.c.Load(); c != nil {
-					ms.letGo(c)
-				}
+				s.letGo(l, ms)
 				quit <- nil
 				return
 			}
@@ -969,6 +1067,7 @@ func view(l *link, fb *framebuffer, host string, density, bits int) error {
 	s.mu.Lock()
 	s.full()
 	s.mu.Unlock()
+	go s.mover(l)
 	// The screen, in two parts that never wait for each other. The reader
 	// applies each update to the framebuffer, notes what changed, and asks for
 	// the next one at once. The drawer paints what changed since it last drew:
@@ -1095,7 +1194,7 @@ func view(l *link, fb *framebuffer, host string, density, bits int) error {
 			if slow >= 3 && s.density > 1 && !s.sharpen.oneX {
 				s.density, s.degraded, s.sharpen.wasSlow = 1, true, true
 				glog.printf("drawing is slow (%s for %d KB): switching to 1×", d.Round(time.Millisecond), sent/1024)
-				s.swap()
+				s.show()
 				slow = 0
 			}
 			s.mu.Unlock()
