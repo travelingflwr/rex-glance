@@ -135,7 +135,7 @@ func handshake(rw io.ReadWriteCloser, user, password string) (*rfbConn, error) {
 		if reason == "" {
 			reason = "wrong username or password?"
 		}
-		return nil, fmt.Errorf("login refused: %s", reason)
+		return nil, fmt.Errorf("%w: %s", errRefused, reason)
 	}
 
 	// ClientInit: shared, so we don't throw anyone else off.

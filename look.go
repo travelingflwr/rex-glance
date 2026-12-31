@@ -32,15 +32,20 @@ import (
 type pipeConn struct {
 	io.Reader
 	io.WriteCloser
-	cmd *exec.Cmd
+	cmd  *exec.Cmd
+	once sync.Once
 }
 
 func (p *pipeConn) Close() error {
-	p.WriteCloser.Close()
-	if p.cmd.Process != nil {
-		p.cmd.Process.Kill()
-	}
-	return p.cmd.Wait()
+	var err error
+	p.once.Do(func() {
+		p.WriteCloser.Close()
+		if p.cmd.Process != nil {
+			p.cmd.Process.Kill()
+		}
+		err = p.cmd.Wait()
+	})
+	return err
 }
 
 // dial reaches the machine's screen-sharing port. It tries ssh's own
@@ -51,17 +56,29 @@ func (p *pipeConn) Close() error {
 // greeting, which the returned connection hands back first.
 func dial(host string, port int) (io.ReadWriteCloser, error) {
 	if host == "localhost" || host == "127.0.0.1" {
-		return greeted(net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 5*time.Second))
+		return greeted(dialTCP(fmt.Sprintf("127.0.0.1:%d", port), 5*time.Second))
 	}
 	conn, sshErr := sshTunnel(host, port)
 	if sshErr == nil {
 		return conn, nil
 	}
-	conn, err := greeted(net.DialTimeout("tcp", net.JoinHostPort(host, fmt.Sprint(port)), 8*time.Second))
+	conn, err := greeted(dialTCP(net.JoinHostPort(host, fmt.Sprint(port)), 8*time.Second))
 	if err != nil {
 		return nil, fmt.Errorf("can't reach %s's screen sharing: through ssh, %v; directly, %v", host, sshErr, err)
 	}
 	return conn, nil
+}
+
+// dialTCP connects directly, noticing a dead link in about 15 seconds, as
+// sshTunnel does.
+func dialTCP(addr string, timeout time.Duration) (io.ReadWriteCloser, error) {
+	d := net.Dialer{Timeout: timeout, KeepAliveConfig: net.KeepAliveConfig{
+		Enable: true, Idle: 5 * time.Second, Interval: 5 * time.Second, Count: 3}}
+	c, err := d.Dial("tcp", addr)
+	if err != nil {
+		return nil, err // not c: a nil *net.TCPConn in an interface isn't nil
+	}
+	return c, nil
 }
 
 func sshTunnel(host string, port int) (io.ReadWriteCloser, error) {
@@ -239,7 +256,18 @@ func lookCmd(args []string) error {
 	if *slow {
 		bits = 4
 	}
-	return view(c, fb, host, density, bits)
+	return view(newLink(c, func() (*rfbConn, error) {
+		conn, err := dial(host, *port)
+		if err != nil {
+			return nil, err
+		}
+		c, err := handshake(conn, *userName, pw)
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return c, nil
+	}), fb, host, density, bits)
 }
 
 // snap waits for the first full frame and saves it.
@@ -313,6 +341,8 @@ type screen struct {
 	since    time.Time
 	mac      bool // a Mac: Ctrl+Option sends ⌘
 	degraded bool // dropped to 1× because drawing was slow
+
+	down bool // the connection dropped; the picture is the last one
 
 	pos     atomic.Pointer[place] // where the picture sits, for input
 	img     int                   // the kitty image on screen, 1 or 2 (0 before the first)
@@ -757,12 +787,23 @@ func (s *screen) hitDone(ev event) bool {
 	return p.ch > 0 && ev.y/p.ch == p.rows-1 && p.doneAt > 0 && ev.x/p.cw >= p.doneAt-1
 }
 
+// setDown says on the status line whether the connection is down.
+func (s *screen) setDown(down bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.down = down
+	s.status()
+}
+
 func (s *screen) status() {
 	secs := time.Since(s.since).Seconds()
 	kbs := float64(s.bytesSent) / 1024 / max(secs, 1)
 	dot := colGood
 	if s.degraded {
 		dot = colSlow
+	}
+	if s.down {
+		dot = colDone
 	}
 	name := " ● " + s.host
 	// The details, longest first; the first that fits is shown.
@@ -775,6 +816,9 @@ func (s *screen) status() {
 		fmt.Sprintf("%.0f KB/s", kbs), "")
 	if s.degraded { // say so, when there's room
 		details = append([]string{"1× slow link · " + details[0]}, details...)
+	}
+	if s.down {
+		details = []string{"Reconnecting…"}
 	}
 	width := func(t string) int { return len([]rune(t)) }
 	room := s.paneCols - width(name) - width(doneLabel) - 1
@@ -819,17 +863,20 @@ func boolInt(b bool) int {
 // watching video, and fewer, fuller draws travel better on a slow link.
 const maxDraws = 8
 
-func view(c *rfbConn, fb *framebuffer, host string, density, bits int) error {
+func view(l *link, fb *framebuffer, host string, density, bits int) error {
+	c := l.c.Load()
+	mac := c.Mac
+	defer l.drop()
 	fd := int(os.Stdin.Fd())
 	old, err := term.MakeRaw(fd)
 	if err != nil {
 		return fmt.Errorf("look needs a terminal (or use --snapshot): %w", err)
 	}
 	defer term.Restore(fd, old)
-	s := &screen{out: os.Stdout, fb: fb, host: host, density: density, bits: bits, mac: c.Mac, since: time.Now()}
+	s := &screen{out: os.Stdout, fb: fb, host: host, density: density, bits: bits, mac: mac, since: time.Now()}
 	s.sharpen.density = density
 	openLog(host)
-	glog.printf("screen %dx%d, mac=%v, density %d, %d bits a channel", fb.W, fb.H, c.Mac, density, bits)
+	glog.printf("screen %dx%d, mac=%v, density %d, %d bits a channel", fb.W, fb.H, mac, density, bits)
 	os.Stdout.WriteString("\x1b]2;Glance: " + host + "\x07") // the pane's title
 	os.Stdout.WriteString("\x1b[?25l\x1b[?7l")               // hide the cursor, no line wrap
 	defer os.Stdout.WriteString(dropImages + "\x1b[0m\x1b[?7h\x1b[?25h\x1b[H\x1b[2J")
@@ -859,19 +906,29 @@ func view(c *rfbConn, fb *framebuffer, host string, density, bits int) error {
 	go func() {
 		var pending []byte
 		ms := &mouseState{}
+		var last *rfbConn
 		// handle sends the events in pending, keeping what's unfinished.
 		handle := func(final bool) bool {
 			evs, used := parseInput(pending, final)
 			pending = append(pending[:0], pending[used:]...)
 			for _, ev := range evs {
 				if ev.quit || s.hitDone(ev) {
-					ms.letGo(c)
+					if c := l.c.Load(); c != nil {
+						ms.letGo(c)
+					}
 					quit <- nil
 					return false
 				}
-				if err := s.send(c, ms, commandChord(ev, c.Mac)); err != nil {
-					quit <- err
-					return false
+				c := l.c.Load()
+				if c != last {
+					last, ms.held = c, 0 // a held button went with its connection
+				}
+				if c == nil {
+					continue
+				}
+				if err := s.send(c, ms, commandChord(ev, mac)); err != nil {
+					glog.printf("sending input: %v", err)
+					c.rw.Close() // the reader sees it, and connects again
 				}
 			}
 			return true
@@ -892,7 +949,9 @@ func view(c *rfbConn, fb *framebuffer, host string, density, bits int) error {
 				b, ok = <-chunks
 			}
 			if !ok {
-				ms.letGo(c)
+				if c := l.c.Load(); c != nil {
+					ms.letGo(c)
+				}
 				quit <- nil
 				return
 			}
@@ -910,9 +969,6 @@ func view(c *rfbConn, fb *framebuffer, host string, density, bits int) error {
 	s.mu.Lock()
 	s.full()
 	s.mu.Unlock()
-	if err := c.request(false); err != nil {
-		return err
-	}
 	// The screen, in two parts that never wait for each other. The reader
 	// applies each update to the framebuffer, notes what changed, and asks for
 	// the next one at once. The drawer paints what changed since it last drew:
@@ -927,23 +983,43 @@ func view(c *rfbConn, fb *framebuffer, host string, density, bits int) error {
 	wake := make(chan struct{}, 1)
 	go func() {
 		n := 0
+		err := c.request(false)
 		for {
 			t0 := time.Now()
-			changed, resized, err := c.next(fb)
+			var changed []Rect
+			var resized bool
+			if err == nil {
+				changed, resized, err = c.next(fb)
+			}
 			if err != nil {
-				glog.printf("read error: %v", err)
-				quit <- err
-				return
+				glog.printf("connection lost: %v", err)
+				l.drop()
+				s.setDown(true)
+				if c, err = l.redial(redialEvery, redialFor); err != nil {
+					quit <- fmt.Errorf("the connection dropped and couldn't be made again: %w", err)
+					return
+				}
+				// The whole screen comes again, but only what differs from
+				// the picture still up is drawn.
+				s.mu.Lock()
+				if c.Width != fb.W || c.Height != fb.H {
+					fb.resize(c.Width, c.Height)
+					dirtyMu.Lock()
+					needFull = true
+					dirtyMu.Unlock()
+				}
+				s.mu.Unlock()
+				c.resizeLock = &s.mu
+				l.c.Store(c)
+				s.setDown(false)
+				err = c.request(false)
+				continue
 			}
 			lastUpdate.Store(time.Now().UnixNano())
 			if resized {
 				err = c.request(false)
 			} else {
 				err = c.request(true)
-			}
-			if err != nil {
-				quit <- err
-				return
 			}
 			dirtyMu.Lock()
 			dirty = append(dirty, changed...)
@@ -1036,6 +1112,9 @@ func view(c *rfbConn, fb *framebuffer, host string, density, bits int) error {
 		case err := <-quit:
 			return err
 		case <-time.After(5 * time.Second):
+			if l.c.Load() == nil {
+				continue
+			}
 			if last := time.Unix(0, lastUpdate.Load()); time.Since(last) > 5*time.Second {
 				glog.printf("no update for %s", time.Since(last).Round(time.Second))
 			}

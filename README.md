@@ -106,6 +106,7 @@ rex-glance probe                        # what this terminal can do
 - **A few draws a second at most.** Changes in between go out together, as the newest picture.
 - **It adapts.** If drawing keeps taking more than a quarter of a second, it drops from 2× to 1×, and the status line says so.
 - **It sharpens when still.** Once the screen has been quiet for a moment, what went out coarse is drawn again: `--slow` gets its colours back a few tiles at a time, and a picture that dropped to 1× returns to 2× if the link can carry that in under 0.7 seconds. The next big change goes out coarse again. A blinking cursor doesn't hold this back.
+- **It reconnects in place.** If the connection drops, the last picture stays up, the status line says *Reconnecting…*, and Glance tries again for 2 minutes. Clicks and keys made meanwhile are dropped, not saved up, so nothing lands in the wrong place. Done and Ctrl-] still work.
 - **Clicks don't wait for drawing.** Input goes to the machine even while a slow draw is on its way to you.
 
 ## When something's wrong
